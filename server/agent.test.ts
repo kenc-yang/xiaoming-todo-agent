@@ -5,10 +5,12 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import express from "express";
+import OpenAI from "openai";
 import type { ChatMessage } from "../shared/chat.ts";
 import { createAgent } from "./agent.ts";
 import { createApp } from "./app.ts";
-import { parseModelToolCall } from "./model.ts";
+import { parseModelToolCall, planWithModel } from "./model.ts";
 import { createJsonTaskStore } from "./task-store.ts";
 
 async function setup(t: TestContext) {
@@ -221,4 +223,61 @@ test("模型工具协议拒绝伪成功、未知工具、额外字段和多个�
     { tool_calls: [call("delete", '{"query":"买牛奶"}'), call("delete", '{"query":"取快递"}')] },
   ])
     assert.throws(() => parseModelToolCall(message));
+});
+
+test("真实 SDK 请求关闭思考模式并声明单工具计划，解析 HTTP 工具响应", async (t) => {
+  const mock = express();
+  mock.use(express.json());
+  let requestBody:
+    | {
+        thinking: unknown;
+        tool_choice: unknown;
+        parallel_tool_calls: unknown;
+        messages: { content: string }[];
+        tools: { function: { name: string } }[];
+      }
+    | undefined;
+  mock.post("/v1/chat/completions", (req, res) => {
+    requestBody = req.body;
+    res.json({
+      id: "test-completion",
+      object: "chat.completion",
+      created: 0,
+      model: "test-model",
+      choices: [
+        {
+          index: 0,
+          finish_reason: "tool_calls",
+          message: {
+            role: "assistant",
+            content: null,
+            tool_calls: [
+              {
+                id: "call_1",
+                type: "function",
+                function: { name: "complete", arguments: '{"query":"买牛奶"}' },
+              },
+            ],
+          },
+        },
+      ],
+    });
+  });
+  const server = mock.listen(0, "127.0.0.1");
+  t.after(() => server[Symbol.asyncDispose]());
+  await once(server, "listening");
+  const { port } = server.address() as AddressInfo;
+  const client = new OpenAI({
+    apiKey: "test-only",
+    baseURL: `http://127.0.0.1:${port}/v1`,
+    maxRetries: 0,
+  });
+  const result = await planWithModel([{ role: "user", content: "牛奶已经拎回家啦" }], [], client);
+  assert.deepEqual(result, { action: "complete", query: "买牛奶" });
+  assert.ok(requestBody);
+  assert.deepEqual(requestBody.thinking, { type: "disabled" });
+  assert.equal(requestBody.tool_choice, "required");
+  assert.equal(requestBody.parallel_tool_calls, false);
+  assert.equal(requestBody.messages.at(-1)?.content, "牛奶已经拎回家啦");
+  assert.ok(requestBody.tools.some((tool) => tool.function.name === "clarify"));
 });

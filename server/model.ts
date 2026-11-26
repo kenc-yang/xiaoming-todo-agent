@@ -1,5 +1,8 @@
 import OpenAI from "openai";
-import type { ChatCompletionTool } from "openai/resources/chat/completions";
+import type {
+  ChatCompletionCreateParamsNonStreaming,
+  ChatCompletionTool,
+} from "openai/resources/chat/completions";
 import { z } from "zod";
 import type { ChatMessage } from "../shared/chat.ts";
 import type { Task } from "../shared/task.ts";
@@ -46,14 +49,20 @@ export function parseModelToolCall(message: {
   return planSchema.parse({ ...parameters, action: call.function.name });
 }
 
-export async function planWithModel(messages: ChatMessage[], tasks: Task[]): Promise<unknown> {
-  const response = await getModelClient().chat.completions.create({
+export async function planWithModel(
+  messages: ChatMessage[],
+  tasks: Task[],
+  client: OpenAI = getModelClient(),
+): Promise<unknown> {
+  const request: ChatCompletionCreateParamsNonStreaming & { thinking: { type: "disabled" } } = {
     model,
     temperature: 0,
     max_tokens: 600,
     tools,
     tool_choice: "required",
     parallel_tool_calls: false,
+    // DeepSeek 默认思考模式不支持 required；此处关闭思考以强制返回工具计划。
+    thinking: { type: "disabled" },
     messages: [
       {
         role: "system",
@@ -68,7 +77,8 @@ query 使用用户给出的任务描述；不要擅自缩小范围来从多个�
       },
       ...messages.slice(-24),
     ],
-  });
+  };
+  const response = await client.chat.completions.create(request);
   const message = response.choices[0]?.message;
   if (!message) throw new Error("模型没有返回消息。");
   return parseModelToolCall(message);
